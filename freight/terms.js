@@ -53,6 +53,16 @@ export function requireOpen(parcel) {
     { stage: parcel.stage });
 }
 
+export function requireWritable(parcel) {
+  conflict(parcel.stage === 'open' || parcel.stage === 'retained', 'PARCEL_LOCKED',
+    '须先解除预留，且已交接货物不可改动', { stage: parcel.stage });
+}
+
+export function requireSplittable(parcel) {
+  conflict(parcel.stage === 'open' || parcel.stage === 'allocated', 'PARCEL_LOCKED',
+    '已交接或已拆封终结的货物不能再拆封分运', { stage: parcel.stage });
+}
+
 export function notFound(label) {
   return new FreightError('NOT_FOUND', label + '不存在', 404);
 }

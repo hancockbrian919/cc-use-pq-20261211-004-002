@@ -14,6 +14,7 @@ let sessionCommand;
 
 const panels = {
   warehouse: ['仓内核对', () => import('./panels/warehouse.js')],
+  split: ['现场拆封', () => import('./panels/split.js')],
   customs: ['清单查验', () => import('./panels/customs.js')],
   security: ['航空安检', () => import('./panels/security.js')],
   ramp: ['装载交接', () => import('./panels/ramp.js')],
@@ -86,7 +87,9 @@ function render(parcel) {
   const tabs = node('div', undefined, 'tablist');
   const detail = node('div', undefined, 'detail');
   const meta = node('p',
-    waitingNames[parcel.stage === 'open' ? parcel.readiness.waiting : parcel.stage] + ' · 申报第 ' + parcel.revision + ' 版',
+    waitingNames[parcel.stage === 'open' ? parcel.readiness.waiting : parcel.stage]
+      + (parcel.stage === 'retained' ? ' · ' + waitingNames[parcel.readiness.waiting] : '')
+      + ' · 申报第 ' + parcel.revision + ' 版',
     'meta');
   const enabled = parcel.stage === 'dispatched' ? ['ramp', 'history'] : Object.keys(panels);
   for (const key of enabled) {
@@ -98,6 +101,11 @@ function render(parcel) {
   workspace.hidden = false;
 }
 
+const actionRoles = {
+  register: 'warehouse', revise: 'warehouse', scan: 'warehouse', split: 'warehouse',
+  decide: 'customs', inspect: 'security', allocate: 'ramp', release: 'ramp', dispatch: 'ramp'
+};
+
 async function openPanel(key, parcel, detail, tabs, selected) {
   const turn = ++viewGeneration;
   for (const control of tabs.children) control.setAttribute('aria-pressed', String(control === selected));
@@ -108,7 +116,7 @@ async function openPanel(key, parcel, detail, tabs, selected) {
     const allowed = () => turn === viewGeneration;
     const content = await panel.render(parcel, {
       request,
-      submit: (action, data) => submit(key, action, data, parcel, allowed)
+      submit: (action, data) => submit(actionRoles[action], action, data, parcel, allowed)
     });
     if (allowed()) detail.replaceChildren(content);
   } catch (error) {
@@ -135,11 +143,17 @@ async function submit(role, action, data, parcel, allowed) {
   const requestId = sessionCommand?.fingerprint === fingerprint ? sessionCommand.id : requestCode();
   sessionCommand = { id: requestId, fingerprint };
   try {
-    await request('/api/commands', {
+    const result = await request('/api/commands', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ request: requestId, ...body })
     });
+    if (sessionCommand?.id === requestId) sessionCommand = undefined;
+    if (allowed() && action === 'split' && result.pieces?.length) {
+      await queue();
+      await selectParcel(result.pieces[0].id);
+      return;
+    }
   } catch (error) {
     if (error.code === 'STALE_VERSION' && allowed()) {
       await selectParcel(parcel.id);
@@ -149,7 +163,6 @@ async function submit(role, action, data, parcel, allowed) {
     }
     throw error;
   }
-  if (sessionCommand?.id === requestId) sessionCommand = undefined;
   if (allowed()) await selectParcel(parcel.id);
   await queue();
 }

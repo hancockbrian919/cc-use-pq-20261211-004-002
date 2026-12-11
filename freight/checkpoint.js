@@ -1,10 +1,10 @@
-import { code, choice, conflict, object, text, requireFact, requireOpen } from './terms.js';
+import { code, choice, conflict, object, text, requireFact, requireWritable } from './terms.js';
 import { declarationSummary } from './declarations.js';
 
 const outcomes = ['pass', 'hold'];
 
 function scanned(parcel) {
-  requireOpen(parcel);
+  requireWritable(parcel);
   conflict(parcel.scan && parcel.scan.discrepancies.length === 0,
     'SCAN_REQUIRED', '须有无差异的当前实扫记录');
 }
@@ -58,4 +58,22 @@ export function readiness(parcel) {
 export function requireCleared(parcel) {
   const state = readiness(parcel);
   conflict(state.ready, 'NOT_CLEARED', '货箱的清单及安检均须通过', state);
+}
+
+// A split continuation piece keeps the original flight slot while awaiting its own
+// re-weigh and re-screening. Once the new seal observation and inspection both pass,
+// the protected slot becomes a normal reservation again.
+export function restoreReservation(parcel) {
+  if (parcel.stage !== 'retained') return parcel;
+  if (!readiness(parcel).ready) return parcel;
+  return {
+    ...parcel,
+    stage: 'allocated',
+    allocation: {
+      ...parcel.allocation,
+      grams: parcel.scan.grams,
+      seal: parcel.seal,
+      revision: parcel.revision
+    }
+  };
 }

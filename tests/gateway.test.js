@@ -100,6 +100,66 @@ test('HTTP rejects malformed input, wrong office and stale writes, leaving a rea
   assert.equal((await payload(send, '/api/queue', 405, post({}))).code, 'BAD_METHOD');
 });
 
+test('on-site split creates two independent parcels with traceable receipts over HTTP', async context => {
+  const { send, ledger, command } = await service(context);
+  const data = {
+    seal: 'SEAL-WEB',
+    items: [
+      { id: 'LIST-G', label: '退税普货', units: 2, grams: 600, regime: 'rebate', handling: 'general' },
+      { id: 'LIST-C', label: '受限配件', units: 1, grams: 900, regime: 'standard', handling: 'controlled' }
+    ]
+  };
+  const register = command('BOX-WEB', 'register', data);
+  await payload(send, '/api/commands', 201, post(register));
+  for (const action of [
+    ['scan', { seal: 'SEAL-WEB', grams: 2100, counts: [{ id: 'LIST-G', units: 2 }, { id: 'LIST-C', units: 1 }] }],
+    ['decide', { id: 'LIST-G', outcome: 'pass', reason: '普货查验通过' }],
+    ['decide', { id: 'LIST-C', outcome: 'pass', reason: '受限查验通过' }],
+    ['inspect', { method: 'manual', outcome: 'pass', reason: '人工安检通过' }],
+    ['allocate', { flight: 'ZX-615' }]
+  ]) {
+    await payload(send, '/api/commands', 201, post(command('BOX-WEB', action[0], action[1])));
+  }
+  const split = command('BOX-WEB', 'split', {
+    sealContinue: 'SEAL-WC', sealHold: 'SEAL-WH', reason: '随附单证暂扣',
+    lines: [{ id: 'LIST-G', destination: 'continue' }, { id: 'LIST-C', destination: 'hold' }]
+  });
+  const result = await payload(send, '/api/commands', 201, post(split));
+  assert.deepEqual(result.pieces.map(piece => piece.id), ['BOX-WEB-C', 'BOX-WEB-H']);
+  assert.equal(result.parcel.stage, 'split');
+
+  const continuation = await payload(send, '/api/parcels/BOX-WEB-C', 200);
+  assert.equal(continuation.stage, 'retained');
+  assert.equal(continuation.lineage.source, 'BOX-WEB');
+  assert.equal(continuation.decisions['LIST-G'].inherited, true);
+  assert.equal(continuation.inspection, null);
+
+  // The retained waiting filter exposes the protected continuation piece.
+  const queue = await payload(send, '/api/queue?waiting=retained&limit=25', 200);
+  assert.ok(queue.records.some(row => row.id === 'BOX-WEB-C'));
+  assert.equal(queue.records.find(row => row.id === 'BOX-WEB-C').allocation, 'ZX-615');
+
+  // Re-weigh and re-screen the continuation, then hand it off on the protected flight.
+  for (const action of [
+    ['scan', { seal: 'SEAL-WC', grams: 1205, counts: [{ id: 'LIST-G', units: 2 }] }],
+    ['inspect', { method: 'xray', outcome: 'pass', reason: '拆封后通道判图' }]
+  ]) {
+    await payload(send, '/api/commands', 201, post(command('BOX-WEB-C', action[0], action[1])));
+  }
+  await payload(send, '/api/commands', 201, post(command('BOX-WEB-C', 'dispatch', {
+    seal: 'SEAL-WC', flight: 'ZX-615', receipt: 'RCPT-WEB-C'
+  })));
+  const receipt = await payload(send, '/api/receipts/RCPT-WEB-C', 200);
+  assert.equal(receipt.source.parcel, 'BOX-WEB');
+  assert.equal(receipt.source.splitSeal, 'SEAL-WC');
+  assert.equal(receipt.lines[0].checked.sourceParcel, 'BOX-WEB');
+  assert.equal(receipt.scan.seal, 'SEAL-WC');
+
+  const held = await payload(send, '/api/parcels/BOX-WEB-H', 200);
+  assert.equal(held.stage, 'open');
+  assert.equal(held.allocation, null);
+});
+
 test('immutable manifest cursor and receipt queries share a single committed handoff', async context => {
   const { send, prepare, reserve, handOver } = await service(context);
   for (const id of ['BOX-ONE', 'BOX-TWO', 'BOX-THREE']) {

@@ -11,6 +11,8 @@ export const flightCatalog = Object.freeze([
 export function flightUsage(parcels) {
   const total = { grams: 0, controlledGrams: 0, reserved: 0, handedOver: 0 };
   for (const parcel of parcels) {
+    // A split source box is a closed outer carton; its load now lives in the two split pieces.
+    if (parcel.stage === 'split') continue;
     total.grams += parcel.allocation.grams;
     if (parcel.allocation.handling === 'controlled') total.controlledGrams += parcel.allocation.grams;
     if (parcel.stage === 'dispatched') total.handedOver += 1;
@@ -49,13 +51,15 @@ export function allocate(parcel, input, currentParcels) {
 }
 
 export function release(parcel, input) {
-  conflict(parcel.stage === 'allocated', 'NOT_RESERVED', '只有尚未交接的预留可以解除');
+  conflict(parcel.stage === 'allocated' || parcel.stage === 'retained',
+    'NOT_RESERVED', '只有尚未交接的预留可以解除');
   object(input, '解除预留', ['reason']);
   return { ...parcel, stage: 'open', allocation: null, releaseReason: text(input.reason, '解除依据') };
 }
 
 export function dispatch(parcel, input, actor, occurredAt) {
-  conflict(parcel.stage === 'allocated', 'NOT_RESERVED', '须预留航班才可交接');
+  conflict(parcel.stage === 'allocated', 'NOT_RESERVED',
+    parcel.stage === 'retained' ? '拆封续运件须先凭新封签复秤实扫并重新通过安检' : '须预留航班才可交接');
   requireCleared(parcel);
   object(input, '装载交接', ['seal', 'flight', 'receipt']);
   const seal = code(input.seal, '交接封签');
@@ -78,7 +82,7 @@ export function dispatch(parcel, input, actor, occurredAt) {
 }
 
 export function frozenHandoff(parcel) {
-  const { dispatch: signed, scan, items, decisions, inspection, allocation } = parcel;
+  const { dispatch: signed, scan, items, decisions, inspection, allocation, lineage } = parcel;
   return {
     receipt: signed.receipt,
     parcelId: parcel.id,
@@ -89,6 +93,11 @@ export function frozenHandoff(parcel) {
     revision: signed.revision,
     grams: allocation.grams,
     handling: allocation.handling,
+    source: lineage ? {
+      parcel: lineage.source,
+      splitSeq: lineage.seq,
+      splitSeal: lineage.seal
+    } : null,
     lines: items.map(item => ({ ...item, checked: decisions[item.id] })),
     scan,
     inspection

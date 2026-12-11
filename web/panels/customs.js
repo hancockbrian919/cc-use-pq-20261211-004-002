@@ -5,9 +5,11 @@ export function render(parcel, context) {
   panel.append(node('h3', '逐份清单查验'), facts(parcel.items.map(item => {
     const decision = parcel.decisions[item.id];
     const result = decision ? (decision.outcome === 'pass' ? '通过' : '待复查') + ' · ' + decision.reason : '未裁决';
-    return item.id + ' · ' + item.label + ' · ' + result;
+    const inherited = decision?.inherited ? ' · 继承自 ' + decision.sourceParcel : '';
+    return item.id + ' · ' + item.label + ' · ' + result + inherited;
   })));
-  if (parcel.stage !== 'open') return panel;
+  const writable = parcel.stage === 'open' || parcel.stage === 'retained';
+  if (!writable) return panel;
   if (!parcel.scan || parcel.scan.discrepancies.length) {
     panel.append(node('p', '先由仓内核对岗位提交一致的实扫记录。', 'note'));
     return panel;

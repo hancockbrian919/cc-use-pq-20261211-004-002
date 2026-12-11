@@ -5,7 +5,9 @@ export const waitingNames = {
   security: '待安检',
   ramp: '可预留',
   allocated: '已预留',
-  dispatched: '已交接'
+  retained: '舱位保护中',
+  dispatched: '已交接',
+  split: '已拆封分运'
 };
 
 export function node(tag, value, className) {
@@ -45,6 +47,7 @@ export function field({ name, label, initial = '', type = 'text', options, help 
       option.value = value;
       input.append(option);
     }
+    if (initial) input.value = initial;
   } else if (type === 'textarea') {
     input = node('textarea');
     input.spellcheck = false;
@@ -54,7 +57,7 @@ export function field({ name, label, initial = '', type = 'text', options, help 
     if (type === 'number') input.min = '0';
   }
   input.name = name;
-  input.value = initial;
+  if (!options) input.value = initial;
   input.required = true;
   wrapper.append(input);
   if (help) wrapper.append(node('span', help, 'note'));
@@ -63,7 +66,7 @@ export function field({ name, label, initial = '', type = 'text', options, help 
 
 export function actionForm(title, fields, submit) {
   const form = node('form', undefined, 'action');
-  form.append(node('h3', title), ...fields.map(field));
+  form.append(node('h3', title), ...fields.map(entry => entry.nodeType ? entry : field(entry)));
   const submitButton = node('button', title);
   submitButton.type = 'submit';
   const output = node('p', '', 'output');

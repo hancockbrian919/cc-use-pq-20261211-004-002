@@ -1,4 +1,4 @@
-import { code, integer, text, object, choice, conflict, requireFact, requireOpen, cargoClasses } from './terms.js';
+import { code, integer, text, object, choice, conflict, requireFact, requireOpen, requireWritable, cargoClasses } from './terms.js';
 
 const itemFields = ['id', 'label', 'units', 'grams', 'regime', 'handling'];
 
@@ -59,7 +59,6 @@ export function revise(parcel, input) {
     revisionReason: reason
   };
 }
-
 function measuredCounts(items, counts) {
   requireFact(Array.isArray(counts) && counts.length <= 24, 'INVALID_COUNTS', '实扫件数需要明细数组');
   const known = new Set(items.map(row => row.id));
@@ -75,7 +74,7 @@ function measuredCounts(items, counts) {
 }
 
 export function recordScan(parcel, input, actor) {
-  requireOpen(parcel);
+  requireWritable(parcel);
   object(input, '复核扫描', ['seal', 'grams', 'counts']);
   const seal = code(input.seal, '扫码封签');
   const grams = integer(input.grams, '实测总克重', 1, 1000000);
@@ -100,8 +99,11 @@ export function recordScan(parcel, input, actor) {
     actor
   };
 
-  // On each physical scan, approvals are re-established against the new observation.
-  return { ...parcel, scan, decisions: {}, inspection: null };
+  // On each physical scan, locally established approvals are re-established against the new
+  // observation. Customs conclusions inherited from an on-site split stay with their declarations.
+  const retained = Object.fromEntries(Object.entries(parcel.decisions)
+    .filter(([, decision]) => decision.inherited));
+  return { ...parcel, scan, decisions: retained, inspection: null };
 }
 
 export function declarationSummary(parcel) {

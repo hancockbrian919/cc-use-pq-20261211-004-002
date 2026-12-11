@@ -5,8 +5,11 @@ const screeningMethods = [['xray', '通道判图'], ['manual', '人工复查']];
 export function render(parcel, context) {
   const panel = node('div');
   const controlled = parcel.items.some(item => item.handling === 'controlled');
-  panel.append(node('h3', '整箱航空安检'),
+  panel.append(node('h3', parcel.lineage ? '新封签重新安检' : '整箱航空安检'),
     node('p', controlled ? '受限货 · 须人工复查' : '普通货 · 支持通道判图或人工复查', 'note'));
+  if (parcel.lineage && !parcel.inspection) {
+    panel.append(node('p', '原外箱封签已破坏，原整箱安检结论作废，须凭新封签重新通过安检。', 'danger'));
+  }
   if (parcel.inspection) {
     const { method, outcome, reason: evidence } = parcel.inspection;
     panel.append(facts([
@@ -14,7 +17,8 @@ export function render(parcel, context) {
       (outcome === 'pass' ? '通过' : '待复查') + ' · ' + evidence
     ]));
   }
-  if (parcel.stage !== 'open') return panel;
+  const writable = parcel.stage === 'open' || parcel.stage === 'retained';
+  if (!writable) return panel;
   if (!parcel.scan || parcel.scan.discrepancies.length) {
     panel.append(node('p', '先由仓内核对岗位提交一致的实扫记录。', 'note'));
     return panel;

@@ -24,6 +24,9 @@ export function registration(submit) {
 export function render(parcel, context) {
   const panel = node('div');
   panel.append(node('h3', '清单和封签'), node('p', '当前封签 ' + parcel.seal, 'meta'));
+  if (parcel.lineage) {
+    panel.append(node('p', '拆封来源箱 ' + parcel.lineage.source + ' · 查验结论按清单继承', 'meta'));
+  }
   panel.append(facts(parcel.items.map(item =>
     item.id + ' · ' + item.label + ' · ' + item.units + ' 件 · 单件 ' + item.grams + ' g · '
       + (item.regime === 'rebate' ? '退税申报' : '普通申报'))));
@@ -33,12 +36,15 @@ export function render(parcel, context) {
   } else if (parcel.scan) {
     panel.append(node('p', '实扫一致 · 总克重 ' + parcel.scan.grams + ' g', 'meta'));
   }
-  if (parcel.stage !== 'open') return panel;
+  if (parcel.stage !== 'open' && parcel.stage !== 'retained') return panel;
+  if (parcel.stage === 'retained') {
+    panel.append(node('p', '原航班舱位保护中：先凭新封签复秤实扫，再重新安检后才能交接。', 'note'));
+  }
   const counts = parcel.items.map(item => ({
     name: 'count-' + item.id, label: item.id + ' 实扫件数', type: 'number',
     initial: parcel.scan?.counts.find(row => row.id === item.id)?.units ?? ''
   }));
-  panel.append(actionForm('记录实扫', [
+  panel.append(actionForm(parcel.lineage ? '新封签复秤实扫' : '记录实扫', [
     seal(parcel.seal),
     { name: 'grams', label: '实测总克重', type: 'number', initial: parcel.scan?.grams ?? '' },
     ...counts
@@ -47,8 +53,10 @@ export function render(parcel, context) {
     grams: Number(form.grams),
     counts: parcel.items.map(item => ({ id: item.id, units: Number(form['count-' + item.id]) }))
   })));
-  panel.append(actionForm('更正申报', [
-    seal(''), items(JSON.stringify(parcel.items, null, 2)), { name: 'reason', label: '更正依据' }
-  ], form => context.submit('revise', { ...dataForDeclaration(form), reason: form.reason })));
+  if (parcel.stage === 'open' && !parcel.lineage) {
+    panel.append(actionForm('更正申报', [
+      seal(''), items(JSON.stringify(parcel.items, null, 2)), { name: 'reason', label: '更正依据' }
+    ], form => context.submit('revise', { ...dataForDeclaration(form), reason: form.reason })));
+  }
   return panel;
 }

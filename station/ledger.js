@@ -2,8 +2,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { code, integer, text, choice, object, conflict, requireFact, notFound, roles } from '../freight/terms.js';
 import { register, revise, recordScan, declarationSummary } from '../freight/declarations.js';
-import { decideDeclaration, inspectParcel, readiness } from '../freight/checkpoint.js';
+import { decideDeclaration, inspectParcel, readiness, restoreReservation } from '../freight/checkpoint.js';
 import { allocate, release, dispatch, frozenHandoff, flightUsage, flightCatalog } from '../freight/ramp.js';
+import { splitParcel } from '../freight/split.js';
 
 const tables = String.raw`
   PRAGMA foreign_keys = ON;
@@ -32,7 +33,7 @@ const tables = String.raw`
 `;
 
 const permits = {
-  register: 'warehouse', revise: 'warehouse', scan: 'warehouse',
+  register: 'warehouse', revise: 'warehouse', scan: 'warehouse', split: 'warehouse',
   decide: 'customs', inspect: 'security', allocate: 'ramp', release: 'ramp', dispatch: 'ramp'
 };
 
@@ -50,7 +51,9 @@ function digest(input) {
 
 export function summary(parcel, version) {
   const load = readiness(parcel);
-  const waiting = parcel.stage === 'open' ? load.waiting : parcel.stage;
+  const waiting = parcel.stage === 'open' ? load.waiting
+    : parcel.stage === 'retained' ? 'retained'
+    : parcel.stage;
   return {
     id: parcel.id,
     version,
@@ -100,14 +103,18 @@ export class Ledger {
       .map(row => JSON.parse(row.json));
   }
 
+  allParcels() {
+    return this.database.prepare('SELECT json FROM parcels').all().map(row => JSON.parse(row.json));
+  }
+
   decide(current, input, stamp) {
     const { action, data, role } = input;
     switch (action) {
       case 'register': return register(input.parcel, data);
       case 'revise': return revise(current, data);
-      case 'scan': return recordScan(current, data, role);
-      case 'decide': return decideDeclaration(current, data, role);
-      case 'inspect': return inspectParcel(current, data, role);
+      case 'scan': return restoreReservation(recordScan(current, data, role));
+      case 'decide': return restoreReservation(decideDeclaration(current, data, role));
+      case 'inspect': return restoreReservation(inspectParcel(current, data, role));
       case 'allocate': return allocate(current, data, this.flightParcels(data?.flight ?? ''));
       case 'release': return release(current, data);
       case 'dispatch': return dispatch(current, data, role, stamp);
@@ -136,6 +143,11 @@ export class Ledger {
       }
 
       const stamp = this.clock().toISOString();
+
+      if (input.action === 'split') {
+        return this.commitSplit(input, JSON.parse(row.json), row.version, fingerprint, stamp);
+      }
+
       const next = this.decide(row ? JSON.parse(row.json) : null, input, stamp);
       const version = (row?.version ?? 0) + 1;
       const record = summary(next, version);
@@ -161,6 +173,55 @@ export class Ledger {
     }
   }
 
+  commitSplit(input, sourceParcel, sourceVersion, fingerprint, stamp) {
+    const existing = this.allParcels();
+    const occupiedIds = new Set(existing.map(parcel => parcel.id));
+    const activeSeals = new Set(existing
+      .filter(parcel => parcel.stage !== 'dispatched' && parcel.stage !== 'split')
+      .map(parcel => parcel.seal));
+    const { source, pieces } = splitParcel(sourceParcel, input.data, occupiedIds, activeSeals, input.request);
+
+    const persist = (parcel, version, waiting) => this.database.prepare(`
+      INSERT INTO parcels(id,version,stage,waiting,flight,json) VALUES (?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET version=excluded.version, stage=excluded.stage,
+        waiting=excluded.waiting, flight=excluded.flight, json=excluded.json
+    `).run(parcel.id, version, parcel.stage, waiting, parcel.allocation?.flight ?? null, JSON.stringify(parcel));
+
+    const nextSourceVersion = sourceVersion + 1;
+    const sourceRecord = summary(source, nextSourceVersion);
+    persist(source, nextSourceVersion, sourceRecord.waiting);
+    const logged = this.database.prepare(`
+      INSERT INTO journal(request,digest,parcel,version,role,action,stamp,response)
+      VALUES (?,?,?,?,?,?,?,?)
+    `).run(input.request, fingerprint, source.id, nextSourceVersion, input.role,
+      input.action, stamp, JSON.stringify({ parcel: sourceRecord, stamp }));
+    const seq = logged.lastInsertRowid;
+    this.database.prepare('INSERT INTO event_facts(seq,input) VALUES (?,?)')
+      .run(seq, JSON.stringify(input.data));
+
+    const pieceRecords = pieces.map(parcel => {
+      const withSeq = { ...parcel, lineage: { ...parcel.lineage, seq } };
+      const record = summary(withSeq, 1);
+      persist(withSeq, 1, record.waiting);
+      this.database.prepare(`
+        INSERT INTO journal(request,digest,parcel,version,role,action,stamp,response)
+        VALUES (?,?,?,?,?,?,?,?)
+      `).run(input.request + ':' + withSeq.id, fingerprint, withSeq.id, 1,
+        input.role, 'split', stamp, JSON.stringify({ parcel: record, stamp }));
+      return record;
+    });
+
+    const response = {
+      parcel: sourceRecord,
+      pieces: pieceRecords,
+      stamp
+    };
+    this.database.prepare('UPDATE journal SET response=? WHERE seq=?')
+      .run(JSON.stringify(response), seq);
+    this.database.exec('COMMIT');
+    return { ...response, replayed: false };
+  }
+
   saveReceipt(parcel) {
     const receipt = frozenHandoff(parcel);
     const exists = this.database.prepare('SELECT parcel FROM receipts WHERE receipt=?').get(receipt.receipt);
@@ -174,7 +235,7 @@ export class Ledger {
     integer(limit, '每页容量', 1, 25);
     if (after) code(after, '翻页位置');
     if (waiting) choice(waiting, '待办范围',
-      ['scan', 'discrepancy', 'customs', 'security', 'ramp', 'allocated', 'dispatched']);
+      ['scan', 'discrepancy', 'customs', 'security', 'ramp', 'allocated', 'retained', 'dispatched', 'split']);
     this.database.exec('BEGIN');
     try {
       const current = this.epoch();
@@ -202,20 +263,70 @@ export class Ledger {
     return { ...parcel, version: row.version, readiness: readiness(parcel) };
   }
 
+  detailRow(rawId) {
+    const row = this.versioned(code(rawId, '货箱'));
+    if (!row) throw notFound('货箱');
+    return JSON.parse(row.json);
+  }
+
   history(id, before = Number.MAX_SAFE_INTEGER) {
-    this.detail(id);
+    const parcel = this.detailRow(id);
     integer(before, '历史位置', 1, Number.MAX_SAFE_INTEGER);
     const rows = this.database.prepare(`
       SELECT seq,version,role,action,stamp FROM journal
       WHERE parcel=? AND seq<? ORDER BY seq DESC LIMIT 16
     `).all(id, before).map(row => ({ ...row }));
-    const events = rows.slice(0, 15);
-    return { events, next: rows.length > 15 ? events.at(-1).seq : null };
+    let events = rows.slice(0, 15);
+    let next = rows.length > 15 ? events.at(-1).seq : null;
+    if (parcel.lineage && before > parcel.lineage.seq) {
+      const sourceEvent = this.database.prepare('SELECT stamp FROM journal WHERE seq=?')
+        .get(parcel.lineage.seq);
+      // The piece's own split journal row is bookkeeping; the source split row is the real lineage.
+      events = events.filter(event => !(event.action === 'split' && event.seq !== parcel.lineage.seq));
+      events = [{
+        seq: parcel.lineage.seq,
+        version: 1,
+        role: 'warehouse',
+        action: 'split',
+        stamp: sourceEvent?.stamp,
+        split: true
+      }, ...events].slice(0, 15);
+    }
+    return { events, next };
+  }
+
+  splitFact(id, sequence) {
+    const parcel = this.detailRow(id);
+    const lineage = parcel.lineage;
+    requireFact(lineage && lineage.seq === sequence, 'NOT_FOUND', '操作依据不存在');
+    const sourceRow = this.versioned(lineage.source);
+    if (!sourceRow) throw notFound('拆封来源箱');
+    const event = this.database.prepare('SELECT seq,version,role,action,stamp FROM journal WHERE seq=?')
+      .get(lineage.seq);
+    const facts = this.database.prepare('SELECT input FROM event_facts WHERE seq=?').get(lineage.seq);
+    const evidence = JSON.parse(facts.input);
+    return {
+      ...event,
+      evidence: {
+        ...evidence,
+        request: lineage.request,
+        sourceParcel: lineage.source,
+        pieceParcel: parcel.id,
+        pieceSeal: lineage.seal,
+        inheritedLines: parcel.items.map(item => ({
+          id: item.id,
+          outcome: parcel.decisions[item.id]?.outcome ?? null,
+          reason: parcel.decisions[item.id]?.reason ?? null
+        }))
+      },
+      result: { waiting: 'scan' }
+    };
   }
 
   historyFact(id, sequence) {
-    this.detail(id);
+    const parcel = this.detailRow(id);
     integer(sequence, '操作序号', 1, Number.MAX_SAFE_INTEGER);
+    if (parcel.lineage?.seq === sequence) return this.splitFact(id, sequence);
     const event = this.database.prepare(`
       SELECT j.seq,j.role,j.action,j.stamp,j.version,j.response,f.input
       FROM journal j JOIN event_facts f ON f.seq=j.seq WHERE j.parcel=? AND j.seq=?
